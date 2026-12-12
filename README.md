@@ -1,8 +1,16 @@
-# FastRender PCFlow 2
+# FastRender PCFlow 2 · Stage 1 P5 RGB
 
 基于 Wan2.2 TI2V-5B 的代理视频到 RGB 视频训练代码。输入逐帧对齐的结构代理、RGB 首帧和文本，训练完整 DiT；VAE 与文本编码器保持冻结。代理类型支持 `graybox`、`semantic`、`depth` 和 `coarse_mesh`。
 
-两阶段的全局 batch 都为 **32**。第一阶段使用原版 Large latent loss，第二阶段使用 **LCFM + Internal LCPL**。默认 K=1，验证与推理使用一步 Euler 更新。
+默认配置 `configs/train_stage1_p5_rgb.json` 只训练第一阶段。每卡 batch 为 **2**，八卡全局 batch 为 **16**。每条视频先走固定 `p=0`，再走 4 个均匀采样的 `p∈[0,1)`。每个起点保留原有的 `(1-p) × latent endpoint MSE`，取五项平均。
+
+固定起点的预测 latent 由冻结的 Wan VAE 解码，与全部真实 RGB 帧计算像素 L1，权重为 `1.0`。四个随机起点的速度分别与固定起点的速度做余弦方向约束，固定起点的速度在这一项停止梯度，方向项均值的权重为 `0.01`。每个起点前向后立即反传，下一起点共用该条样本已编码的输入。
+
+训练仍使用 1344×768、24 FPS、BF16 和 1,500 个优化器步。训练片段为 31–32 帧，模型输入补齐到 33 帧。验证与推理仍用一步 Euler。训练时显存检查上限按配置与物理显存的较小值执行。
+
+### 上游基线
+
+以下两阶段设置对应上游基线配置 `configs/train_magpie_large_pcflow_b32.json`。
 
 | 配置 | 第一阶段 `short` | 第二阶段 `full` |
 | --- | --- | --- |
@@ -33,7 +41,7 @@ DiT、冻结文本编码器、VAE（含 Internal LCPL decoder）、前向与反�
 建议使用 Linux、Python 3.12 和匹配的 NVIDIA 驱动。先为目标 CUDA 环境安装 `requirements.txt` 指定版本的 PyTorch 与 torchvision，再安装其余依赖：
 
 ```bash
-cd fastrender-pcflow2
+cd fastrender-pcflow2-stage1-p5-rgb
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
@@ -61,7 +69,7 @@ fastrender_large_pcflow_bs32/
 ### 生成 FastRender 的 prompt 索引
 
 ```bash
-python prompt_rewrite.py --config configs/train_magpie_large_pcflow_b32.json
+python prompt_rewrite.py --config configs/train_stage1_p5_rgb.json
 ```
 
 脚本从 tar 元数据提取正文并进行确定性的文本整理，使用本地 tokenizer 统计 token 长度，输出到配置中的 `prompt_index`。代理类型标签与固定说明在编码前加入；切片继承原视频的正文和类型。
@@ -71,7 +79,7 @@ python prompt_rewrite.py --config configs/train_magpie_large_pcflow_b32.json
 `validation.py` 是验证逻辑源码，保留在包内；历史生成视频和媒体文件不在包中。需要默认 Magpie 验证集时可显式下载：
 
 ```bash
-python validation.py --config configs/train_magpie_large_pcflow_b32.json
+python validation.py --config configs/train_stage1_p5_rgb.json
 ```
 
 不需要验证时，将配置中的 `validation` 设为 `null`。自备 case 时按 [数据说明](docs/data.md) 中的目录约定准备媒体并修改 `validation.cases`。
@@ -81,49 +89,29 @@ python validation.py --config configs/train_magpie_large_pcflow_b32.json
 以下命令在项目根目录执行，使用已激活环境中的 `python`；也可通过 `PYTHON` 环境变量选择解释器。只在显式执行命令时启动训练，包内不含服务器专用队列或后台监控任务。
 
 ```bash
-# CPU loss 测试，不需要模型权重、数据或 GPU
-python -m unittest discover -s tests -p 'test_pcflow*.py' -v
+# CPU 测试
+python -m unittest discover -s tests -v
 
 # 第一阶段真实 batch 的两步 GPU 预检，更新仅在内存中保留
 bash scripts/train_pcflow_curriculum.sh preflight short 2
 
-# 先完成第一阶段，让 short/last 可供第二阶段载入
-torchrun --standalone --nproc_per_node=8 train_large.py \
-  --config configs/train_magpie_large_pcflow_b32.json train --stage short
-
-# 第二阶段预检：检查真实 batch、LCPL 分支和 K=1 边界
-bash scripts/train_pcflow_curriculum.sh preflight full 2
-
-# 完成第二阶段
-torchrun --standalone --nproc_per_node=8 train_large.py \
-  --config configs/train_magpie_large_pcflow_b32.json train --stage full
-```
-
-完成环境预检后，新实验也可直接顺序运行两阶段：
-
-```bash
+# 正式训练第一阶段
 bash scripts/train_pcflow_curriculum.sh train
 ```
 
-预检不写 checkpoint 或验证视频。第二阶段预检存在 `short/last` 时会载入它；若尚未训练第一阶段，只能检查基础模型上的执行路径，不能替代阶段衔接验证。
+预检只在内存中更新模型。正式训练输出到 `output/fastrender-pcflow2-stage1-p5-rgb/short/`。每 100 个优化器步保存实况 DiT、EMA DiT 和训练状态，再用 EMA 对原有五个验证样本各生成一段完整视频和一段首个短片段视频。完整视频为 158 帧，短片为 32 帧。按上游规则保留最新完整 checkpoint 和历次验证视频。
 
-默认输出为 `output/fastrender-pcflow2/{short,full}/`。每 100 次更新保存实况 DiT、EMA DiT 和各 rank 的训练状态，然后用 EMA 权重验证。第二阶段从第一阶段的实况 DiT 初始化，建立本阶段的 AdamW 和 EMA。第一阶段最终 checkpoint 和历史验证视频会保留。
-
-中断后可在对应阶段的 `train` 命令后追加 `--resume`。同配置和卡数下可恢复 AdamW、EMA、随机状态和预热步数。上一版的 FP32 权重、AdamW 状态和 EMA 会在加载时转换为 BF16。若从仅有 DiT 的 checkpoint 继续，日志会标明优化器和随机状态重新初始化。
-
-可选的单卡 decoder 特征一致性与反向检查需要自己准备模型和至少 17 帧、24 FPS 的视频：
+中断后可以从最新检查点恢复 AdamW、EMA、随机状态和预热步数。恢复时使用原来的配置和卡数。
 
 ```bash
-python tests/check_pcflow_decoder.py \
-  --model-dir models/Wan2.2-TI2V-5B \
-  --video examples/input.mp4
+torchrun --standalone --nproc_per_node=8 train_large.py train --stage short --resume
 ```
 
 一步推理默认优先选 EMA，传 `--weights live` 可显式选实况权重。代理和首帧需为原始 1344×768。
 
 ```bash
-python train_large.py --config configs/train_magpie_large_pcflow_b32.json render \
-  --checkpoint output/fastrender-pcflow2/full/last \
+python train_large.py render \
+  --checkpoint output/fastrender-pcflow2-stage1-p5-rgb/short/last \
   --proxy examples/proxy.mp4 --reference examples/reference.png \
   --prompt "A camera moves through the scene." --proxy-type graybox \
   --steps 1 --output output/prediction.mp4
@@ -132,9 +120,9 @@ python train_large.py --config configs/train_magpie_large_pcflow_b32.json render
 ## 代码与参考
 
 - `train_large.py`、`large_dit.py`：完整 DiT 的 FSDP2 训练与 checkpoint。
-- `curriculum_bridge.py`：第一阶段原版 Large、第二阶段 PCFlow 的分派。
+- `stage1_p5_rgb.py` 和 `curriculum_bridge.py` 实现五起点和 RGB 像素监督，配置决定使用的训练目标。
 - `pcflow_bridge.py`、`pcflow_losses.py`、`pcflow_decoder.py`：PCFlow 目标与 Internal LCPL。
 - `forward_precision.py` 配置 BF16 旋转位置编码和融合注意力。`bf16_adamw.py` 和 `training_microbatch.py` 管理参数更新与前向分组。
 - `solar_pairs.py`、`prompt_rewrite.py`、`validation.py`：数据、文本与可选验证。
 
-训练目标参考 [PCFlow 论文](https://arxiv.org/abs/2608.10544v1) 与 [官方实现](https://github.com/aiimaginglab/PCFlow)，参考 commit 为 `2028210a4252a088891744e35a6e47778c1d7266`。本项目将其损失适配到 Wan 视频模型，并保留原版 Large 的第一阶段、外层 `(1-p)` 权重和 K=1 设置，不是论文图像训练流程的完整复现。
+项目基于 [FastRender PCFlow 2](https://github.com/ShanwenTan/fastrender-pcflow2/tree/8b79dbf28842a7a664bc626d9ce599d8645575f4)。上游 PCFlow 目标参考 [论文](https://arxiv.org/abs/2608.10544v1) 和 [官方实现](https://github.com/aiimaginglab/PCFlow)，参考 commit 为 `2028210a4252a088891744e35a6e47778c1d7266`。

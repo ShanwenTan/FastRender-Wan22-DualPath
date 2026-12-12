@@ -44,19 +44,25 @@ def load_validation_cases(settings, *, default_proxy_type=None):
     return cases
 
 
-def render_validation_case(model, cfg, case):
+def render_validation_case(model, cfg, case, *, frame_range=None):
     case_id, folder, prompt, proxy_type = case
     size = (cfg["width"], cfg["height"])
     frame_count = cfg.get("source_frames", cfg["frames"])
     native = cfg.get("require_native_size", False)
     proxy, _ = read_clip(
         str(folder / "condition.mp4"), frame_count, size, cfg["fps"], require_full_clip=True,
-        proxy_type=proxy_type, require_native_size=native,
+        frame_range=frame_range, proxy_type=proxy_type, require_native_size=native,
     )
-    reference = read_ref(folder / "first_frame.png", size, require_native_size=native)
+    start = frame_range[0] if frame_range is not None else 0
+    if start:
+        first, _ = read_clip(str(folder / "render.mp4"), frame_count, size, cfg["fps"],
+                             frame_range=(start, start + 1), require_native_size=native)
+        reference = first[0]
+    else:
+        reference = read_ref(folder / "first_frame.png", size, require_native_size=native)
     frames = model.render(proxy, reference, prompt, steps=cfg.get("inference_steps", 3), proxy_type=proxy_type)
-    if len(frames) != frame_count:
-        raise ValueError(f"{case_id}: expected {frame_count} generated frames, got {len(frames)}")
+    if len(frames) != len(proxy):
+        raise ValueError(f"{case_id}: expected {len(proxy)} generated frames, got {len(frames)}")
     if any(frame.size != size for frame in frames):
         raise ValueError(f"{case_id}: expected {size[0]}×{size[1]} output frames")
     return frames

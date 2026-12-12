@@ -37,15 +37,17 @@ def collect_step_metrics(accelerator, batches, grad_norm):
     interior_samples = samples - source_samples
     metrics = {
         "bridge_loss": total / samples,
-        "bridge_source_fraction": source_samples / samples,
         "grad_norm": float(ranks[:, 3].max()),
         "samples": samples,
         "frames": frames,
     }
-    if source_samples:
-        metrics["bridge_source_loss"] = source / source_samples
-    if interior_samples:
-        metrics["bridge_interior_loss"] = interior / interior_samples
+    # A multi-start sample contributes both source and interior loss to one record.
+    if progress[0] is not None:
+        metrics["bridge_source_fraction"] = source_samples / samples
+        if source_samples:
+            metrics["bridge_source_loss"] = source / source_samples
+        if interior_samples:
+            metrics["bridge_interior_loss"] = interior / interior_samples
     if accelerator.device.type == "cuda":
         gib = 1024 ** 3
         metrics["gpu_allocated_max_gib"], metrics["gpu_reserved_max_gib"] = (

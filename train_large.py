@@ -20,10 +20,10 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.utils.data import DataLoader
 
 from bf16_adamw import BF16AdamW, clip_sharded_grad_norm_
-from large_dit import check_memory_budget, configure_memory_budget, load_dit, save_dit
+from large_dit import GIB, check_memory_budget, configure_memory_budget, load_dit, save_dit
 from curriculum_bridge import make_bridge, validate_curriculum_config
 from proxy_types import PROXY_TYPES
-from solar_pairs import read_clip, read_ref
+from solar_pairs import read_clip, read_ref, segment_ranges
 from step_metrics import StepLogger, collect_step_metrics
 from training_microbatch import backward_training_batch
 from training_recovery import (
@@ -33,7 +33,7 @@ from training_recovery import (
 from train_bridge import collate_pairs, load_config, setup_data, validate_video_shape
 from validation import load_validation_cases, render_validation_case, validation_video_record
 
-DEFAULT_CONFIG = "configs/train_magpie_large_pcflow_b32.json"
+DEFAULT_CONFIG = "configs/train_stage1_p5_rgb.json"
 
 
 def load_large_config(path, stage=None):
@@ -53,6 +53,11 @@ def validate(model, cfg, cases, checkpoint=None, *, weights="live"):
         return {}
     rank, world_size = dist.get_rank(), dist.get_world_size()
     frames_per_video = cfg["source_frames"]
+    names = [f"{case[1].name}.mp4" for case in cases]
+    jobs = [(None, names)]
+    if cfg.get("objective") == "stage1_p5_rgb":
+        short_span = segment_ranges(frames_per_video, cfg["segments_per_video"])[0]
+        jobs.append((short_span, [f"short/{name}" for name in names]))
     model.eval()
     try:
         torch.cuda.reset_peak_memory_stats(model.pipe.device)
@@ -62,22 +67,24 @@ def validate(model, cfg, cases, checkpoint=None, *, weights="live"):
             staging_name = [f".{out.name}-{uuid4().hex}.incomplete" if rank == 0 else None]
             dist.broadcast_object_list(staging_name, src=0)
             staging = out.with_name(staging_name[0])
-            names = [f"{case[1].name}.mp4" for case in cases]
             if len(set(names)) != len(names):
                 raise ValueError("Validation output filenames must be unique")
             if rank == 0:
                 if out.exists():
                     raise FileExistsError(out)
                 staging.mkdir(parents=True)
+                if len(jobs) > 1:
+                    (staging / "short").mkdir()
             dist.barrier()
-        for offset in range(0, len(cases), world_size):
-            index = offset + rank
-            # FSDP requires all ranks to participate in each forward collective.
-            case = cases[min(index, len(cases) - 1)]
-            frames = render_validation_case(model, cfg, case)
-            if checkpoint is not None and index < len(cases):
-                save_video(frames, str(staging / names[index]), fps=cfg["fps"], quality=5)
-            del frames
+        for frame_range, filenames in jobs:
+            for offset in range(0, len(cases), world_size):
+                index = offset + rank
+                # FSDP requires all ranks to participate in each forward collective.
+                case = cases[min(index, len(cases) - 1)]
+                frames = render_validation_case(model, cfg, case, frame_range=frame_range)
+                if checkpoint is not None and index < len(cases):
+                    save_video(frames, str(staging / filenames[index]), fps=cfg["fps"], quality=5)
+                del frames
         if checkpoint is not None:
             dist.barrier()
             if rank == 0:
@@ -87,11 +94,18 @@ def validate(model, cfg, cases, checkpoint=None, *, weights="live"):
                     "weights": weights, "width": cfg["width"], "height": cfg["height"],
                     "denoiser_steps": cfg.get("inference_steps", 3), "frames": frames_per_video, "fps": cfg["fps"], "cases": rows,
                 }
+                if len(jobs) > 1:
+                    span, short_names = jobs[1]
+                    metadata["short_cases"] = [
+                        dict(validation_video_record(case, name), source_frame_range=list(span),
+                             frames=span[1] - span[0], model_frames=cfg["frames"])
+                        for case, name in zip(cases, short_names, strict=True)
+                    ]
                 (staging / "cases.json").write_text(
                     json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
                 )
                 os.rename(staging, out)
-                print(f"Validation step {step}: saved {len(cases)} videos to {out}", flush=True)
+                print(f"Validation step {step}: saved {len(cases) * len(jobs)} videos to {out}", flush=True)
             dist.barrier()
         return check_memory_budget(model.pipe.device, cfg["memory_limit_gib"])
     finally:
@@ -143,9 +157,14 @@ def validate_checkpoint(model, optimizer, cfg, cases, checkpoint):
 def run_steps(cfg, accelerator, out, logger, probe_steps):
     if accelerator.num_processes != 8:
         raise ValueError("This configuration requires eight ranks on one node")
-    if (cfg["micro_batch_size"], cfg["gradient_accumulation_steps"], cfg["global_batch_size"]) != (4, 1, 32):
-        raise ValueError("Expected micro-batch 4, accumulation 1 and global batch 32")
+    expected_batch = 2 if cfg.get("objective") == "stage1_p5_rgb" else 4
+    if (cfg["micro_batch_size"], cfg["gradient_accumulation_steps"], cfg["global_batch_size"]) != (
+        expected_batch, 1, accelerator.num_processes * expected_batch,
+    ):
+        raise ValueError(f"Expected per-GPU batch {expected_batch}, accumulation 1 and a matching global batch")
     device = accelerator.device
+    if cfg.get("objective") == "stage1_p5_rgb":
+        cfg["memory_limit_gib"] = min(cfg["memory_limit_gib"], torch.cuda.get_device_properties(device).total_memory / GIB)
     configure_memory_budget(device, cfg["memory_limit_gib"])
     set_seed(cfg["seed"], device_specific=True)
     validation = cfg.get("validation")
@@ -181,7 +200,7 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
             (out / "training_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         print(
             f"{cfg['stage']} · {len(data)} samples · {sum(p.numel() for p in parameters):,} trainable DiT parameters "
-            f"· {cfg['learning_rate']:.2g} LR · 8 GPUs × 4 samples · {cfg['memory_limit_gib']} GiB target "
+            f"· {cfg['learning_rate']:.2g} LR · 8 GPUs × {expected_batch} samples · {cfg['memory_limit_gib']:.2f} GiB target "
             f"· loss forward batch {cfg.get('loss_micro_batch_size', cfg['micro_batch_size'])}",
             flush=True,
         )
@@ -250,7 +269,7 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
                 })
             if (probe_steps or step == 1 or step % cfg["log_every"] == 0) and accelerator.is_main_process:
                 components = "".join(
-                    f" {name}={metrics[name]:.6f}" for name in model.loss_components
+                    f" {name}={metrics[name]:.6f}" for name in loss_components
                 )
                 print(f"step={step} loss={metrics['bridge_loss']:.6f} "
                       f"estimated_peak={memory['gpu_estimated_peak_device_gib']:.2f} GiB{components}", flush=True)

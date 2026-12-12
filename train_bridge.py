@@ -46,12 +46,15 @@ def load_config(path, stage=None):
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
     if cfg.get("default_proxy_type") is not None:
         validate_proxy_type(cfg["default_proxy_type"])
+    stage = stage or cfg.get("default_stage")
     if stage is None:
         return cfg
 
     curriculum = cfg.get("curriculum")
     if curriculum is None:
         raise ValueError("Training with --stage needs a curriculum in the config")
+    if stage not in curriculum:
+        raise ValueError(f"Stage {stage!r} is not configured")
     cfg.update(curriculum[stage])
     cfg["stage"] = stage
     if stage == "short":
@@ -134,14 +137,18 @@ class ProxyBridge(DiffusionTrainingModule):
         context = context.masked_fill(~mask.bool().unsqueeze(-1), 0)
         return proxy, reference, context
 
-    def endpoint(self, state, progress, reference, context, checkpoint=False):
+    def endpoint_with_velocity(self, state, progress, reference, context, checkpoint=False):
         inputs = fix_reference(state, reference)
         # Progress identifies the state on the proxy bridge. The model predicts velocity in Wan time.
         remaining_time = self.bridge_start_time * (1.0 - progress)
         timestep = inputs.new_tensor([1000.0 * remaining_time])
         velocity = self.predict_velocity(inputs, timestep, context, checkpoint)
         prediction = inputs - remaining_time * velocity
-        return fix_reference(prediction, reference)
+        return fix_reference(prediction, reference), velocity
+
+    def endpoint(self, state, progress, reference, context, checkpoint=False):
+        prediction, _ = self.endpoint_with_velocity(state, progress, reference, context, checkpoint)
+        return prediction
 
     def predict_velocity(self, inputs, timestep, context, checkpoint):
         return self.pipe.model_fn(
@@ -154,9 +161,8 @@ class ProxyBridge(DiffusionTrainingModule):
             return 0.0
         return random.random()
 
-    def forward(self, pairs, progress=None, checkpoint=True, *, return_progress=False):
-        if isinstance(pairs, dict):
-            pairs = (pairs,)
+    @torch.no_grad()
+    def training_latents(self, pairs):
         source, reference, context = self.conditions(
             [pair["proxy"] for pair in pairs],
             [pair["reference"] for pair in pairs],
@@ -168,6 +174,12 @@ class ProxyBridge(DiffusionTrainingModule):
         )
         if source.shape != target.shape or reference.shape != target[:, :, :1].shape:
             raise ValueError(f"Source/target/reference latent shape mismatch for {[pair['id'] for pair in pairs]}")
+        return source, target, reference, context
+
+    def forward(self, pairs, progress=None, checkpoint=True, *, return_progress=False):
+        if isinstance(pairs, dict):
+            pairs = (pairs,)
+        source, target, reference, context = self.training_latents(pairs)
         # Wan shares the per-token timestep vector within a local batch.
         if progress is None:
             progress = self.sample_training_progress()
@@ -385,6 +397,8 @@ def main():
     render.add_argument("--steps", type=int, choices=[1, 2], default=1)
     args = parser.parse_args()
     cfg = load_config(args.config, getattr(args, "stage", None))
+    if cfg.get("objective") == "stage1_p5_rgb":
+        parser.error("The five-start RGB configuration requires train_large.py")
     validate_video_shape(cfg)
     if args.mode in ("train", "preflight") and cfg.get("init_lora") and not Path(cfg["init_lora"]).is_file():
         raise FileNotFoundError(f"Full stage needs the short-stage LoRA: {cfg['init_lora']}")

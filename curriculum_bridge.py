@@ -2,9 +2,13 @@
 from large_dit import LargeBridge as OriginalLargeBridge
 from pcflow_bridge import PCFlowBridge
 from pcflow_losses import validate_pcflow_config
+from stage1_p5_rgb import Stage1P5RGBBridge, validate_stage1_loss
 
 
 def validate_curriculum_config(cfg):
+    if cfg.get("objective") == "stage1_p5_rgb":
+        validate_stage1_loss(cfg)
+        return
     if cfg.get("objective") == "latent_bridge":
         if cfg.get("stage") != "short":
             raise ValueError("The original latent objective is only the short stage")
@@ -20,5 +24,7 @@ def validate_curriculum_config(cfg):
 
 def make_bridge(cfg, device, *, mesh=None):
     validate_curriculum_config(cfg)
+    if cfg.get("objective") == "stage1_p5_rgb":
+        return Stage1P5RGBBridge(cfg, device, mesh=mesh)
     cls = OriginalLargeBridge if cfg.get("objective") == "latent_bridge" else PCFlowBridge
     return cls(cfg, device, mesh=mesh)
