@@ -1,12 +1,14 @@
 # FastRender PCFlow 2 · Stage 1 P5 RGB
 
-基于 Wan2.2 TI2V-5B 的代理视频到 RGB 视频训练代码。输入逐帧对齐的结构代理、RGB 首帧和文本，训练完整 DiT；VAE 与文本编码器保持冻结。代理类型支持 `graybox`、`semantic`、`depth` 和 `coarse_mesh`。
+基于 Wan2.2 TI2V-5B 的代理视频到 RGB 视频训练代码。默认输入为逐帧对齐的结构代理和 RGB 首帧，训练完整 DiT，冻结 VAE。DiT 的交叉注意力接收固定的 BF16 零向量，模型只从视觉输入获取条件。代理类型支持 `graybox`、`semantic`、`depth` 和 `coarse_mesh`。
 
-默认配置 `configs/train_stage1_p5_rgb.json` 只训练第一阶段。每卡 batch 为 **2**，八卡全局 batch 为 **16**。每条视频先走固定 `p=0`，再走 4 个均匀采样的 `p∈[0,1)`。每个起点保留原有的 `(1-p) × latent endpoint MSE`，取五项平均。
+默认配置 `configs/train_stage1_p5_rgb.json` 只训练第一阶段。每卡 batch 为 **1**，梯度累积 **2** 次后更新，八卡全局 batch 为 **16**。每条视频先走固定 `p=0`，再走 4 个均匀采样的 `p∈[0,1)`。每个起点保留原有的 `(1-p) × latent endpoint MSE`，取五项平均。
 
 固定起点的预测 latent 由冻结的 Wan VAE 解码，与全部真实 RGB 帧计算像素 L1，权重为 `1.0`。四个随机起点的速度分别与固定起点的速度做余弦方向约束，固定起点的速度在这一项停止梯度，方向项均值的权重为 `0.01`。每个起点前向后立即反传，下一起点共用该条样本已编码的输入。
 
-训练仍使用 1344×768、24 FPS、BF16 和 1,500 个优化器步。训练片段为 31–32 帧，模型输入补齐到 33 帧。验证与推理仍用一步 Euler。训练时显存检查上限按配置与物理显存的较小值执行。
+训练使用 1344×768、24 FPS、BF16 和 3,000 个优化器步。训练片段为 31–32 帧，模型输入补齐到 33 帧。验证与推理用一步 Euler。训练时显存检查上限按配置与物理显存的较小值执行。
+
+默认训练路径在 GPU 上按需重建 VAE 的因果缓存和固定起点的 DiT 激活。启动脚本使用 CUDA 可扩展分配，本配置的软件显存预留为 0 GiB。
 
 ### 上游基线
 
@@ -52,24 +54,23 @@ python -m pip install -r requirements.txt
 所有配置路径均相对于项目工作目录。可直接在 JSON 中改为自己的位置；启动脚本的缓存默认写入项目下 `.cache/`，也可通过 `TMPDIR`、`XDG_CACHE_HOME`、`TORCH_HOME`、`HF_HOME` 等环境变量覆盖。
 
 ```text
-fastrender_large_pcflow_bs32/
-├── configs/train_magpie_large_pcflow_b32.json
+fastrender-pcflow2-stage1-p5-rgb/
+├── configs/train_stage1_p5_rgb.json
 ├── configs/magpie_all_shards.json
 ├── models/Wan2.2-TI2V-5B/        # 自行准备原始模型 snapshot
 └── data/FastRender/
     ├── train/magpie/             # 自行准备 Magpie tar 分片
-    ├── magpie_prompts.jsonl      # 运行 prompt_rewrite.py 生成
     └── validation/              # 可选验证媒体，包内不提供
 ```
 
-模型目录需要 DiT 的 safetensors index 与分片、`Wan2.2_VAE.pth`、`models_t5_umt5-xxl-enc-bf16.pth` 和 `google/umt5-xxl/` tokenizer。tar 样本包含同名前缀的 `condition.mp4`、`render.mp4`、`first_frame.png` 与 JSON 元数据。默认配置检查 30,597 条原始视频，并按 seed=42 稳定划分两个阶段。
+默认配置需要 DiT 的 safetensors index 与分片和 `Wan2.2_VAE.pth`。tar 样本包含同名前缀的 `condition.mp4`、`render.mp4`、`first_frame.png` 与 JSON 元数据。默认配置从 30,597 条原始视频中按 seed=42 划出第一阶段样本。
 
 完整目录格式、自制数据约定和代理类型见 [数据说明](docs/data.md)。本压缩包不含模型权重、训练数据、validation 媒体、checkpoint 或训练日志。
 
-### 生成 FastRender 的 prompt 索引
+### 上游文本配置的 prompt 索引
 
 ```bash
-python prompt_rewrite.py --config configs/train_stage1_p5_rgb.json
+python prompt_rewrite.py --config configs/train_magpie_large_pcflow_b32.json
 ```
 
 脚本从 tar 元数据提取正文并进行确定性的文本整理，使用本地 tokenizer 统计 token 长度，输出到配置中的 `prompt_index`。代理类型标签与固定说明在编码前加入；切片继承原视频的正文和类型。
@@ -113,7 +114,7 @@ torchrun --standalone --nproc_per_node=8 train_large.py train --stage short --re
 python train_large.py render \
   --checkpoint output/fastrender-pcflow2-stage1-p5-rgb/short/last \
   --proxy examples/proxy.mp4 --reference examples/reference.png \
-  --prompt "A camera moves through the scene." --proxy-type graybox \
+  --proxy-type graybox \
   --steps 1 --output output/prediction.mp4
 ```
 

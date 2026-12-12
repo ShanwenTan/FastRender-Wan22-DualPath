@@ -4,7 +4,8 @@
   "dataset_dir": "data/FastRender",
   "selected_shards": "configs/magpie_all_shards.json",
   "default_proxy_type": "graybox",
-  "prompt_index": "data/FastRender/magpie_prompts.jsonl",
+  "prompt_index": null,
+  "use_text_conditioning": false,
   "width": 1344,
   "height": 768,
   "require_native_size": true,
@@ -15,7 +16,7 @@
   "weight_decay": 0.01,
   "gradient_clip": 1.0,
   "ema_decay": 0.995,
-  "gradient_accumulation_steps": 1,
+  "gradient_accumulation_steps": 2,
   "data_workers": 1,
   "save_every": 100,
   "validation": {
@@ -29,7 +30,7 @@
     ]
   },
   "log_every": 10,
-  "micro_batch_size": 2,
+  "micro_batch_size": 1,
   "global_batch_size": 16,
   "source_frames": 158,
   "expected_pairs": 30597,
@@ -41,16 +42,17 @@
     "short": {
       "frames": 33,
       "epochs": 1,
-      "max_steps": 1500,
+      "max_steps": 3000,
       "output_dir": "output/fastrender-pcflow2-stage1-p5-rgb/short",
       "learning_rate": 2e-05,
       "lr_warmup_steps": 100,
       "pixel_loss": {"lambda": 0.0},
       "objective": "stage1_p5_rgb",
       "loss_micro_batch_size": 1,
-      "stage1_loss": {"rgb_l1_weight": 1.0, "velocity_direction_weight": 0.01}
+      "stage1_loss": {"rgb_l1_weight": 1.0, "velocity_direction_weight": 0.01, "decoder_recompute": "gpu"}
     }
   },
   "memory_limit_gib": 75,
+  "allocator_reserve_gib": 0.0,
   "inference_steps": 1
 }

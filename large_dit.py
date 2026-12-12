@@ -109,12 +109,12 @@ class LargeBridge(ProxyBridge):
         return self.denoiser(inputs, timestep, context)
 
 
-def configure_memory_budget(device, limit_gib):
+def configure_memory_budget(device, limit_gib, *, reserve_gib=3.0):
     total = torch.cuda.get_device_properties(device).total_memory / GIB
-    # NCCL, CUDA contexts and other non-PyTorch allocations need separate room.
-    if not 3 < limit_gib <= total:
-        raise ValueError(f"Invalid memory budget {limit_gib} GiB for a {total:.2f} GiB GPU")
-    torch.cuda.set_per_process_memory_fraction((limit_gib - 3) / total, device)
+    # The caller can reserve part of the device for NCCL and CUDA contexts.
+    if not 0 <= reserve_gib < limit_gib <= total:
+        raise ValueError(f"Invalid memory budget {limit_gib} GiB with {reserve_gib} GiB reserve for a {total:.2f} GiB GPU")
+    torch.cuda.set_per_process_memory_fraction((limit_gib - reserve_gib) / total, device)
 
 
 def check_memory_budget(device, limit_gib):

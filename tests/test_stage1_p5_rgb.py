@@ -1,6 +1,6 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 import json
 import unittest
 from unittest.mock import patch
@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from stage1_p5_rgb import Stage1P5RGBBridge
+from train_bridge import ProxyBridge
 from training_microbatch import backward_training_batch
 import train_large
 
@@ -20,6 +21,7 @@ class ToyStageOneBridge(Stage1P5RGBBridge):
         self.theta = nn.Parameter(torch.tensor([[1.0, 0.5], [0.5, 1.0], [0.8, 1.0], [1.0, -0.5], [-0.5, 1.0]]))
         self.model_frames = 5
         self.bridge_sigma = 0.0
+        self.decoder_recompute = 'cpu_offload'
         self.rgb_l1_weight = 1.0
         self.velocity_direction_weight = direction_weight
         self.progresses = []
@@ -72,17 +74,30 @@ class Stage1P5RGBTests(unittest.TestCase):
 
     def test_rgb_l1_uses_real_frames_and_backpropagates_to_the_decoder_input(self):
         pred = torch.full((1, 3, 5, 1, 1), 0.5, requires_grad=True)
-        fake = SimpleNamespace(pipe=SimpleNamespace(
+        fake = SimpleNamespace(decoder_recompute='cpu_offload', pipe=SimpleNamespace(
             vae=object(), device='cpu',
             preprocess_video=lambda frames, device: torch.full((1, 3, len(frames), 1, 1), -0.5),
         ))
         with patch('stage1_p5_rgb.decode_for_loss', return_value=pred) as decode:
             loss = Stage1P5RGBBridge.rgb_pixel_loss(fake, pred, ({'id': 'clip', 'target': [None] * 4},))
-        decode.assert_called_once_with(fake.pipe.vae, pred, 'cpu')
+        decode.assert_called_once_with(fake.pipe.vae, pred, 'cpu', offload_recompute=True)
         self.assertEqual(loss.item(), 1.0)
         loss.backward()
         torch.testing.assert_close(pred.grad[:, :, :4], torch.full_like(pred[:, :, :4], 1 / 12))
         self.assertEqual(pred.grad[:, :, 4:].count_nonzero().item(), 0)
+        fake.decoder_recompute = 'gpu'
+        with patch('stage1_p5_rgb.decode_gpu_for_loss', return_value=pred) as candidate:
+            gpu_loss = Stage1P5RGBBridge.rgb_pixel_loss(fake, pred, ({'id': 'clip', 'target': [None] * 4},))
+        candidate.assert_called_once_with(fake.pipe.vae, pred, 'cpu')
+        self.assertEqual(loss.item(), gpu_loss.item())
+
+    def test_visual_conditioning_accepts_pairs_without_prompts(self):
+        fake = SimpleNamespace(use_text_conditioning=False, model_frames=5, context_width=8)
+        fake.encode_batch = lambda sequences, **kw: torch.ones(len(list(sequences)), 3, 1, 2, 2, dtype=torch.bfloat16)
+        fake.conditions = MethodType(ProxyBridge.conditions, fake)
+        _, _, context = ProxyBridge.batch_conditions(fake, ({'proxy': [None] * 5, 'reference': None},))
+        self.assertEqual(context.dtype, torch.bfloat16)
+        torch.testing.assert_close(context, torch.zeros(1, 1, 8, dtype=torch.bfloat16))
 
     def test_save_validation_publishes_both_lengths_at_the_same_step(self):
         cfg = train_large.load_large_config(Path(__file__).resolve().parents[1] / train_large.DEFAULT_CONFIG)
@@ -91,10 +106,9 @@ class Stage1P5RGBTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             checkpoint = Path(directory) / 'step-000100'
             checkpoint.mkdir()
-            case = ('magpie/test', Path(directory) / 'test', 'test prompt', 'graybox')
-            model = SimpleNamespace(eval=lambda: None, train=lambda: None, pipe=SimpleNamespace(
-                device='cpu', vae=SimpleNamespace(eval=lambda: None), text_encoder=SimpleNamespace(eval=lambda: None),
-            ))
+            case = ('magpie/test', Path(directory) / 'test', None, 'graybox')
+            model = SimpleNamespace(eval=lambda: None, train=lambda: None, eval_conditioning_encoders=lambda: None,
+                                    pipe=SimpleNamespace(device='cpu'))
             lengths = []
 
             def render(model, cfg, case, *, frame_range):
@@ -115,6 +129,7 @@ class Stage1P5RGBTests(unittest.TestCase):
             self.assertEqual(metadata['optimizer_step'], 100)
             self.assertEqual(metadata['denoiser_steps'], 1)
             self.assertEqual(metadata['short_cases'][0]['source_frame_range'], [0, 32])
+            self.assertNotIn('prompt', metadata['short_cases'][0])
             self.assertTrue((out / 'test.mp4').is_file())
             self.assertTrue((out / 'short/test.mp4').is_file())
 

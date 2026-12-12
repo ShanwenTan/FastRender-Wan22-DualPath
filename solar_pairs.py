@@ -105,7 +105,7 @@ def paired_entries(members):
 class SolarPairs(Dataset):
     def __init__(
         self, root, selected, frames, width, height, fps, *, require_full_clip=False, segments=1, prompts=None,
-        typed_proxies=False, default_proxy_type=None, require_native_size=False,
+        typed_proxies=False, default_proxy_type=None, require_native_size=False, use_text_conditioning=True,
     ):
         self.root = Path(root)
         self.frames = frames
@@ -127,23 +127,25 @@ class SolarPairs(Dataset):
             with tarfile.open(shard, "r:") as archive:
                 members = {entry.name: entry for entry in archive if entry.isfile()}
                 for key, entry in paired_entries(members):
-                    if prompts is None or typed_proxies:
+                    if (use_text_conditioning and prompts is None) or typed_proxies:
                         with archive.extractfile(entry) as contents:
                             metadata = json.load(contents)
                     proxy_type = default_proxy_type
                     if typed_proxies:
                         proxy_type = validate_proxy_type(metadata.get("proxy_type", default_proxy_type or "graybox"))
-                    if prompts is None:
+                    if not use_text_conditioning:
+                        prompt = None
+                    elif prompts is None:
                         prompt = clean_prompt(metadata.get("prompt"))
                     else:
                         if key not in prompts:
                             raise ValueError(f"Missing rewritten prompt for {key} in {shard.name}")
                         prompt = prompts[key]
-                    if prompt:
+                    if prompt or not use_text_conditioning:
                         self.records.append((shard, key, prompt, proxy_type))
             self.members[shard] = members
         if not self.records:
-            raise ValueError("No complete proxy and RGB pairs with prompts in the selected shards")
+            raise ValueError("No complete proxy and RGB pairs in the selected shards")
 
     def __len__(self):
         return len(self.records) * len(self.frame_ranges)
@@ -173,7 +175,9 @@ class SolarPairs(Dataset):
         sample_id = f"{key}[{start}:{end}]" if len(self.frame_ranges) > 1 else key
         if any(t is None or u is None or abs(t-u) > 0.5/self.fps for t, u in zip(proxy_time, target_time)):
             raise ValueError(f"Video timestamps do not align for {sample_id}")
-        sample = {"id": sample_id, "proxy": proxy, "target": target, "reference": ref, "prompt": prompt}
+        sample = {"id": sample_id, "proxy": proxy, "target": target, "reference": ref}
+        if prompt is not None:
+            sample["prompt"] = prompt
         if proxy_type is not None:
             sample["proxy_type"] = proxy_type
         return sample

@@ -50,14 +50,7 @@ class PCFlowBridge(LargeBridge):
         dt = opts.get("delta_progress", 0.05)
         if not math.isfinite(progress) or not 0 <= progress <= 1 - dt:
             raise ValueError("progress must be in [0, 1-delta_progress]")
-        source, reference, context = self.conditions(
-            [pair["proxy"] for pair in pairs], [pair["reference"] for pair in pairs],
-            [format_proxy_prompt(pair["prompt"], pair.get("proxy_type")) for pair in pairs],
-            model_frames=self.model_frames,
-        )
-        target = self.encode_batch((pair["target"] for pair in pairs), model_frames=self.model_frames)
-        if source.shape != target.shape or reference.shape != target[:, :, :1].shape:
-            raise ValueError("Source/target/reference latent shape mismatch")
+        source, target, reference, context = self.training_latents(pairs)
         sigma_min = opts.get("sigma_min", 1e-5)
         state = fixed_anchor(path_state(source, target, progress, sigma_min), reference)
         velocity = self.progress_velocity(state, progress, reference, context, checkpoint)
@@ -114,8 +107,9 @@ class PCFlowBridge(LargeBridge):
         if isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= 32:
             raise ValueError("Euler steps must be an integer in [1, 32]")
         frames = 1 + 4 * ((len(proxy) - 1 + 3) // 4)
+        prompts = [format_proxy_prompt(prompt, proxy_type)] if self.use_text_conditioning else None
         source, anchor, context = self.conditions(
-            [proxy], [reference], [format_proxy_prompt(prompt, proxy_type)], model_frames=frames,
+            [proxy], [reference], prompts, model_frames=frames,
         )
         state = fixed_anchor(source, anchor)
         for index in range(steps):

@@ -83,7 +83,8 @@ class ProxyBridge(DiffusionTrainingModule):
         self.endpoint_probability = cfg["endpoint_probability"]
         if not 0 <= self.endpoint_probability <= 1:
             raise ValueError("endpoint_probability must be in [0, 1]")
-        if cfg.get("prompt_index"):
+        self.use_text_conditioning = cfg.get("use_text_conditioning", True)
+        if self.use_text_conditioning and cfg.get("prompt_index"):
             header = read_prompt_index(cfg["prompt_index"], header_only=True)
             self.prompt_padding_floor = header["rewritten"]["max_tokens"]
         else:
@@ -91,20 +92,25 @@ class ProxyBridge(DiffusionTrainingModule):
         root = Path(cfg["model_dir"])
         index = json.loads((root / "diffusion_pytorch_model.safetensors.index.json").read_text())
         shards = sorted(set(index["weight_map"].values()))
+        models = [
+            ModelConfig(path=[str(root / name) for name in shards]),
+            ModelConfig(path=str(root / "Wan2.2_VAE.pth")),
+        ]
+        tokenizer = None
+        if self.use_text_conditioning:
+            models.append(ModelConfig(path=str(root / "models_t5_umt5-xxl-enc-bf16.pth")))
+            tokenizer = ModelConfig(path=str(root / "google" / "umt5-xxl"))
         self.pipe = WanVideoPipeline.from_pretrained(
             torch_dtype=torch.bfloat16,
             device=device,
-            model_configs=[
-                ModelConfig(path=[str(root / name) for name in shards]),
-                ModelConfig(path=str(root / "Wan2.2_VAE.pth")),
-                ModelConfig(path=str(root / "models_t5_umt5-xxl-enc-bf16.pth")),
-            ],
-            tokenizer_config=ModelConfig(path=str(root / "google" / "umt5-xxl")),
+            model_configs=models,
+            tokenizer_config=tokenizer,
             redirect_common_files=False,
         )
         self.pipe.freeze_except([])
         configure_wan_bf16(self.pipe.dit)
         configure_vae_bf16(self.pipe.vae)
+        self.context_width = self.pipe.dit.text_embedding[0].in_features
         if use_lora:
             self.pipe.dit = self.add_lora_to_model(
                 self.pipe.dit, cfg["lora_targets"], cfg["lora_rank"], upcast_dtype=torch.bfloat16
@@ -131,11 +137,27 @@ class ProxyBridge(DiffusionTrainingModule):
     def conditions(self, proxies, references, prompts, *, model_frames):
         proxy = self.encode_batch(proxies, model_frames=model_frames)
         reference = self.encode_batch(([frame] for frame in references))
+        if not self.use_text_conditioning:
+            return proxy, reference, proxy.new_zeros((len(proxies), 1, self.context_width))
         ids, mask = tokenize_prompt_batch(self.pipe.tokenizer, prompts, self.prompt_padding_floor)
         ids, mask = ids.to(self.pipe.device), mask.to(self.pipe.device)
         context = self.pipe.text_encoder(ids, mask)
         context = context.masked_fill(~mask.bool().unsqueeze(-1), 0)
         return proxy, reference, context
+
+    def batch_conditions(self, pairs):
+        prompts = None
+        if self.use_text_conditioning:
+            prompts = [format_proxy_prompt(pair["prompt"], pair.get("proxy_type")) for pair in pairs]
+        return self.conditions(
+            [pair["proxy"] for pair in pairs], [pair["reference"] for pair in pairs],
+            prompts, model_frames=self.model_frames,
+        )
+
+    def eval_conditioning_encoders(self):
+        self.pipe.vae.eval()
+        if self.pipe.text_encoder is not None:
+            self.pipe.text_encoder.eval()
 
     def endpoint_with_velocity(self, state, progress, reference, context, checkpoint=False):
         inputs = fix_reference(state, reference)
@@ -163,12 +185,7 @@ class ProxyBridge(DiffusionTrainingModule):
 
     @torch.no_grad()
     def training_latents(self, pairs):
-        source, reference, context = self.conditions(
-            [pair["proxy"] for pair in pairs],
-            [pair["reference"] for pair in pairs],
-            [format_proxy_prompt(pair["prompt"], pair.get("proxy_type")) for pair in pairs],
-            model_frames=self.model_frames,
-        )
+        source, reference, context = self.batch_conditions(pairs)
         target = self.encode_batch(
             (pair["target"] for pair in pairs), model_frames=self.model_frames,
         )
@@ -222,8 +239,9 @@ class ProxyBridge(DiffusionTrainingModule):
     def render(self, proxy, reference, prompt, steps, *, proxy_type=None):
         # Validation uses the full held-out clip, including during short-window training.
         render_frames = 1 + 4 * ((len(proxy) - 1 + 3) // 4)
+        prompts = [format_proxy_prompt(prompt, proxy_type)] if self.use_text_conditioning else None
         source, anchor, context = self.conditions(
-            [proxy], [reference], [format_proxy_prompt(prompt, proxy_type)], model_frames=render_frames,
+            [proxy], [reference], prompts, model_frames=render_frames,
         )
         prediction = self.endpoint(source, 0.0, anchor, context)
         if steps == 2:
@@ -238,12 +256,14 @@ def collate_pairs(rows):
 
 
 def setup_data(cfg):
-    prompts = read_prompt_index(cfg["prompt_index"]) if cfg.get("prompt_index") else None
+    use_text = cfg.get("use_text_conditioning", True)
+    prompts = read_prompt_index(cfg["prompt_index"]) if use_text and cfg.get("prompt_index") else None
     data = SolarPairs(
         cfg["dataset_dir"], cfg["selected_shards"], cfg.get("source_frames", cfg["frames"]),
         cfg["width"], cfg["height"], cfg["fps"], require_full_clip="source_frames" in cfg,
         segments=cfg.get("segments_per_video", 1), prompts=prompts, typed_proxies=cfg.get("typed_proxies", False),
         default_proxy_type=cfg.get("default_proxy_type"), require_native_size=cfg.get("require_native_size", False),
+        use_text_conditioning=use_text,
     )
     if "expected_pairs" in cfg and len(data.records) != cfg["expected_pairs"]:
         raise ValueError(f"Expected {cfg['expected_pairs']} source pairs, found {len(data.records)}")
@@ -271,7 +291,8 @@ def run_training(cfg, accelerator, out, step_logger):
     set_seed(cfg["seed"], device_specific=True)
     validation = cfg.get("validation")
     validation_cases = (
-        load_validation_cases(validation, default_proxy_type=cfg.get("default_proxy_type"))
+        load_validation_cases(validation, default_proxy_type=cfg.get("default_proxy_type"),
+                              use_text_conditioning=cfg.get("use_text_conditioning", True))
         if accelerator.is_main_process else []
     )
     dataset = setup_data(cfg)
@@ -323,8 +344,7 @@ def run_training(cfg, accelerator, out, step_logger):
             loader.set_epoch(epoch)
         model.train()
         # Use fixed VAE and text-encoder inference behavior throughout training.
-        accelerator.unwrap_model(model).pipe.vae.eval()
-        accelerator.unwrap_model(model).pipe.text_encoder.eval()
+        accelerator.unwrap_model(model).eval_conditioning_encoders()
         for pairs in loader:
             with accelerator.accumulate(model):
                 loss, progress = model(pairs, return_progress=True)

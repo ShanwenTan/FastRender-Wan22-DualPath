@@ -3,6 +3,7 @@
 import argparse
 from contextlib import nullcontext
 from datetime import timedelta
+from itertools import batched, chain
 import json
 import math
 import os
@@ -110,8 +111,7 @@ def validate(model, cfg, cases, checkpoint=None, *, weights="live"):
         return check_memory_budget(model.pipe.device, cfg["memory_limit_gib"])
     finally:
         model.train()
-        model.pipe.vae.eval()
-        model.pipe.text_encoder.eval()
+        model.eval_conditioning_encoders()
 
 
 def last_target(link):
@@ -157,18 +157,18 @@ def validate_checkpoint(model, optimizer, cfg, cases, checkpoint):
 def run_steps(cfg, accelerator, out, logger, probe_steps):
     if accelerator.num_processes != 8:
         raise ValueError("This configuration requires eight ranks on one node")
-    expected_batch = 2 if cfg.get("objective") == "stage1_p5_rgb" else 4
-    if (cfg["micro_batch_size"], cfg["gradient_accumulation_steps"], cfg["global_batch_size"]) != (
-        expected_batch, 1, accelerator.num_processes * expected_batch,
-    ):
-        raise ValueError(f"Expected per-GPU batch {expected_batch}, accumulation 1 and a matching global batch")
+    batch, accumulation = cfg["micro_batch_size"], cfg["gradient_accumulation_steps"]
+    if (type(batch) is not int or batch < 1 or type(accumulation) is not int or accumulation < 1
+            or cfg["global_batch_size"] != accelerator.num_processes * batch * accumulation):
+        raise ValueError("Per-GPU batch and accumulation must be positive and match the global batch")
     device = accelerator.device
     if cfg.get("objective") == "stage1_p5_rgb":
         cfg["memory_limit_gib"] = min(cfg["memory_limit_gib"], torch.cuda.get_device_properties(device).total_memory / GIB)
-    configure_memory_budget(device, cfg["memory_limit_gib"])
+    configure_memory_budget(device, cfg["memory_limit_gib"], reserve_gib=cfg.get("allocator_reserve_gib", 3.0))
     set_seed(cfg["seed"], device_specific=True)
     validation = cfg.get("validation")
-    cases = load_validation_cases(validation, default_proxy_type=cfg.get("default_proxy_type")) if validation else []
+    cases = load_validation_cases(validation, default_proxy_type=cfg.get("default_proxy_type"),
+                                  use_text_conditioning=cfg.get("use_text_conditioning", True))
     data = setup_data(cfg)
     loader = accelerator.prepare(DataLoader(
         data, batch_size=cfg["micro_batch_size"], shuffle=True,
@@ -192,15 +192,15 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
         ema_decay=cfg.get("ema_decay", 0.995),
     )
     model.train()
-    model.pipe.vae.eval()
-    model.pipe.text_encoder.eval()
+    model.eval_conditioning_encoders()
     limit = probe_steps or cfg["max_steps"]
     if accelerator.is_main_process:
         if not probe_steps:
             (out / "training_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         print(
             f"{cfg['stage']} · {len(data)} samples · {sum(p.numel() for p in parameters):,} trainable DiT parameters "
-            f"· {cfg['learning_rate']:.2g} LR · 8 GPUs × {expected_batch} samples · {cfg['memory_limit_gib']:.2f} GiB target "
+            f"· {cfg['learning_rate']:.2g} LR · 8 GPUs × {batch} samples × {accumulation} accumulation "
+            f"· {cfg['memory_limit_gib']:.2f} GiB target "
             f"· loss forward batch {cfg.get('loss_micro_batch_size', cfg['micro_batch_size'])}",
             flush=True,
         )
@@ -220,16 +220,18 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
                 publish_latest(out, checkpoint)
             restored = "optimizer, EMA and RNG state restored" if recovered is not None else "legacy weights only; fresh optimizer and RNG"
             print(f"RECOVERY: step {step}, {restored}", flush=True)
-    completed_batches = step
+    completed_steps = step
     if step == limit:
         validate_checkpoint(model, optimizer, cfg, cases, out / f"step-{step:06d}")
         return
     for epoch in range(cfg["epochs"]):
         loader.set_epoch(epoch)
-        for pairs in loader:
-            if completed_batches:
-                completed_batches -= 1
+        for batches in batched(loader, accumulation):
+            if completed_steps:
+                completed_steps -= 1
                 continue
+            # The loader yields CPU samples. Loss microbatches move one group to the GPU at a time.
+            pairs = tuple(chain.from_iterable(batches))
             if recovered is not None:
                 restore_training_rng(recovered, model, device)
                 recovered = None
@@ -272,7 +274,8 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
                     f" {name}={metrics[name]:.6f}" for name in loss_components
                 )
                 print(f"step={step} loss={metrics['bridge_loss']:.6f} "
-                      f"estimated_peak={memory['gpu_estimated_peak_device_gib']:.2f} GiB{components}", flush=True)
+                      f"estimated_peak={memory['gpu_estimated_peak_device_gib']:.2f} GiB "
+                      f"step_time={step_time:.2f}s{components}", flush=True)
             if not probe_steps and (step % cfg["save_every"] == 0 or step == limit):
                 state = capture_training_state(
                     optimizer, model, device, cfg, step=step, world_size=accelerator.num_processes,
@@ -328,7 +331,7 @@ def main():
                         help="Use EMA by default when the checkpoint contains it")
     render.add_argument("--proxy", required=True)
     render.add_argument("--reference", required=True)
-    render.add_argument("--prompt", required=True)
+    render.add_argument("--prompt", help="Required when the selected configuration uses text conditioning")
     render.add_argument("--proxy-type", choices=tuple(PROXY_TYPES))
     render.add_argument("--output", required=True)
     render.add_argument("--steps", type=int, choices=range(1, 33), default=None)
@@ -347,6 +350,8 @@ def main():
             cfg["_probe_progress"] = args.progress
         train(cfg, args.steps)
     else:
+        if cfg.get("use_text_conditioning", True) and args.prompt is None:
+            parser.error("--prompt is required for text conditioning")
         size = (cfg["width"], cfg["height"])
         native = cfg.get("require_native_size", False)
         proxy_type = args.proxy_type or cfg.get("default_proxy_type")

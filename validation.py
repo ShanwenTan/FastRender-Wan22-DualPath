@@ -24,21 +24,24 @@ SOURCES = ("https://hf-mirror.com", "https://huggingface.co")
 MEDIA_NAMES = ("condition.mp4", "first_frame.png", "render.mp4")
 
 
-def load_validation_cases(settings, *, default_proxy_type=None):
+def load_validation_cases(settings, *, default_proxy_type=None, use_text_conditioning=True):
     if not settings:
         return []
     root = Path(settings["data_dir"]).resolve()
     proxy_types = settings.get("proxy_types", {})
+    media = (*MEDIA_NAMES, "prompt.txt") if use_text_conditioning else MEDIA_NAMES
     cases = []
     for case_id in settings["cases"]:
         folder = root / case_id
         prompt_path = folder / "prompt.txt"
-        for path in (folder / name for name in (*MEDIA_NAMES, "prompt.txt")):
+        for path in (folder / name for name in media):
             if not path.is_file() or path.stat().st_size == 0:
                 raise FileNotFoundError(f"Missing validation asset {path}; run python validation.py")
-        prompt = prompt_path.read_text(encoding="utf-8").strip()
-        if not prompt:
-            raise ValueError(f"Empty validation prompt: {prompt_path}")
+        prompt = None
+        if use_text_conditioning:
+            prompt = prompt_path.read_text(encoding="utf-8").strip()
+            if not prompt:
+                raise ValueError(f"Empty validation prompt: {prompt_path}")
         proxy_type = validate_proxy_type(proxy_types[case_id]) if case_id in proxy_types else default_proxy_type
         cases.append((case_id, folder, prompt, proxy_type))
     return cases
@@ -74,9 +77,11 @@ def validation_video_record(case, name):
         "id": case_id, "generated": name,
         "proxy": str(folder / "condition.mp4"),
         "first_frame": str(folder / "first_frame.png"),
-        "prompt_file": str(folder / "prompt.txt"), "prompt": format_proxy_prompt(prompt, proxy_type),
         "rgb_target": str(folder / "render.mp4"),
     }
+    if prompt is not None:
+        row["prompt_file"] = str(folder / "prompt.txt")
+        row["prompt"] = format_proxy_prompt(prompt, proxy_type)
     if proxy_type is not None:
         row["proxy_type"] = proxy_type
     return row
@@ -115,8 +120,7 @@ def save_validation_videos(model, cfg, cases, output_dir, step):
             index.replace(out / index.name)
     finally:
         model.train(was_training)
-        model.pipe.vae.eval()
-        model.pipe.text_encoder.eval()
+        model.eval_conditioning_encoders()
     print(f"Validation step {step}: saved {len(cases)} one-step videos to {out}", flush=True)
 
 
@@ -154,7 +158,7 @@ def download(source_path, output, *, expected_size=None):
     raise RuntimeError(f"Could not download {source_path}: {'; '.join(errors)}")
 
 
-def prepare_validation(settings):
+def prepare_validation(settings, *, use_text_conditioning=True):
     root = Path(settings["data_dir"])
     index = root / "source_cases.jsonl"
     download("benchmark/heldout/cases.jsonl", index, expected_size=INDEX_BYTES)
@@ -174,12 +178,14 @@ def prepare_validation(settings):
         folder.mkdir(parents=True, exist_ok=True)
         for name in MEDIA_NAMES:
             jobs.append((row["files"][name], folder / name))
-        prompt = rewrite_prompt(row["prompt"], row["inputs"])
-        (folder / "prompt.txt").write_text(prompt + "\n", encoding="utf-8")
+        if use_text_conditioning:
+            prompt = rewrite_prompt(row["prompt"], row["inputs"])
+            (folder / "prompt.txt").write_text(prompt + "\n", encoding="utf-8")
     with ThreadPoolExecutor(max_workers=4) as pool:
         for future in [pool.submit(download, source, path) for source, path in jobs]:
             future.result()
-    print(f"Prepared {len(load_validation_cases(settings))} fixed held-out cases in {root}", flush=True)
+    cases = load_validation_cases(settings, use_text_conditioning=use_text_conditioning)
+    print(f"Prepared {len(cases)} fixed held-out cases in {root}", flush=True)
 
 
 def main():
@@ -187,7 +193,7 @@ def main():
     parser.add_argument("--config", default="configs/train_magpie_large_pcflow_b32.json")
     args = parser.parse_args()
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
-    prepare_validation(cfg["validation"])
+    prepare_validation(cfg["validation"], use_text_conditioning=cfg.get("use_text_conditioning", True))
 
 
 if __name__ == "__main__":

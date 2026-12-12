@@ -15,6 +15,7 @@ export HF_HOME="${HF_HOME:-$XDG_CACHE_HOME/huggingface}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-2}"
 export MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}" MASTER_PORT="${MASTER_PORT:-29633}"
 export WANDB_MODE="${WANDB_MODE:-disabled}"
+export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 export TOKENIZERS_PARALLELISM=false DIFFSYNTH_SKIP_DOWNLOAD=True
 mode="${1:-train}"
 case "$mode" in

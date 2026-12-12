@@ -36,8 +36,9 @@ class PackageTests(unittest.TestCase):
                 for key, item in value.items():
                     if key in ('model_dir', 'dataset_dir', 'selected_shards',
                                'prompt_index', 'output_dir', 'data_dir'):
-                        self.assertFalse(Path(item).is_absolute(), (key, item))
-                        self.assertNotIn(':', item)
+                        if item is not None:
+                            self.assertFalse(Path(item).is_absolute(), (key, item))
+                            self.assertNotIn(':', item)
                     walk(item)
             elif isinstance(value, list):
                 for item in value:
@@ -55,10 +56,15 @@ class PackageTests(unittest.TestCase):
         base = load_large_config(BASE_CONFIG, 'short')
         self.assertEqual(cfg['stage'], 'short')
         self.assertEqual(cfg['objective'], 'stage1_p5_rgb')
-        self.assertEqual((cfg['micro_batch_size'], cfg['global_batch_size']), (2, 16))
+        self.assertEqual((cfg['micro_batch_size'], cfg['gradient_accumulation_steps'], cfg['global_batch_size']), (1, 2, 16))
+        self.assertEqual(cfg['max_steps'], 3000)
+        self.assertFalse(cfg['use_text_conditioning'])
+        self.assertIsNone(cfg['prompt_index'])
+        self.assertEqual(cfg['allocator_reserve_gib'], 0.0)
+        self.assertEqual(cfg['stage1_loss']['decoder_recompute'], 'gpu')
         for key in ('width', 'height', 'fps', 'frames', 'source_frames', 'validation',
-                    'seed', 'gradient_accumulation_steps', 'lr_warmup_steps', 'learning_rate',
-                    'loss_micro_batch_size', 'ema_decay', 'max_steps', 'save_every', 'inference_steps'):
+                    'seed', 'lr_warmup_steps', 'learning_rate',
+                    'loss_micro_batch_size', 'ema_decay', 'save_every', 'inference_steps'):
             self.assertEqual(cfg[key], base[key], key)
         with self.assertRaisesRegex(ValueError, 'not configured'):
             load_large_config(path, 'full')
