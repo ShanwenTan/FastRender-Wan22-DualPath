@@ -1,0 +1,59 @@
+{
+  "default_stage": "short",
+  "model_dir": "models/Wan2.2-TI2V-5B",
+  "dataset_dir": "data/FastRender",
+  "selected_shards": "configs/magpie_all_shards.json",
+  "default_proxy_type": "graybox",
+  "prompt_index": null,
+  "use_text_conditioning": false,
+  "width": 1344,
+  "height": 768,
+  "require_native_size": true,
+  "fps": 24,
+  "bridge_start_time": 0.66,
+  "bridge_sigma": 0.0,
+  "seed": 42,
+  "weight_decay": 0.01,
+  "gradient_clip": 1.0,
+  "ema_decay": 0.995,
+  "gradient_accumulation_steps": 1,
+  "data_workers": 1,
+  "save_every": 100,
+  "validation": {
+    "data_dir": "data/FastRender/validation",
+    "cases": [
+      "magpie/scene09_player1_029250",
+      "magpie/scene09_player4_039250",
+      "magpie/scene09_player6_044250",
+      "magpie/scene19_player11_017750",
+      "magpie/scene19_player23_000500"
+    ]
+  },
+  "log_every": 10,
+  "micro_batch_size": 2,
+  "global_batch_size": 14,
+  "source_frames": 158,
+  "expected_pairs": 30597,
+  "drop_last": false,
+  "curriculum": {
+    "split_seed": 42,
+    "short_source_pairs": 9600,
+    "segments_per_video": 5,
+    "short": {
+      "frames": 33,
+      "epochs": 1,
+      "max_steps": 3000,
+      "output_dir": "output/fastrender-pcflow2-stage1-wan22-5b-7gpu/short",
+      "learning_rate": 2e-05,
+      "lr_warmup_steps": 100,
+      "pixel_loss": {"lambda": 0.0},
+      "objective": "stage1_p5_rgb",
+      "world_size": 7,
+      "loss_micro_batch_size": 2,
+      "stage1_loss": {"rgb_l1_weight": 1.0, "decoder_recompute": "gpu_cache"}
+    }
+  },
+  "memory_limit_gib": 75,
+  "allocator_reserve_gib": 0.0,
+  "inference_steps": 1
+}
