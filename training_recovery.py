@@ -57,6 +57,8 @@ def capture_training_state(optimizer, model, device, cfg, *, step, world_size):
 def load_training_state(checkpoint, optimizer, cfg, *, step, rank, world_size):
     path = training_state_path(checkpoint, rank)
     if not any(checkpoint.glob("trainer-rank-*.pt")):
+        if cfg.get("objective") == "stage1_p5_rgb":
+            raise FileNotFoundError(f"Stage 1 resume requires optimizer, EMA and RNG state: {checkpoint}")
         return None
     missing = [i for i in range(world_size) if not training_state_path(checkpoint, i).is_file()]
     if missing:
@@ -64,7 +66,13 @@ def load_training_state(checkpoint, optimizer, cfg, *, step, rank, world_size):
     state = torch.load(path, map_location="cpu", weights_only=True)
     if (state["step"], state["world_size"], state["config_signature"]) != (step, world_size, config_signature(cfg)):
         raise ValueError("Trainer checkpoint requires the original configuration and world size")
-    optimizer.load_rank_state_dict(state.pop("optimizer"))
+    rank_state = state.pop("optimizer")
+    if cfg.get("objective") == "stage1_p5_rgb":
+        if optimizer.ema_decay is not None and not (checkpoint / "ema" / ".metadata").is_file():
+            raise FileNotFoundError(f"Stage 1 resume requires the EMA checkpoint: {checkpoint}")
+        if not any(rank_state) or any(shard["step"] != step for shard in rank_state if shard):
+            raise ValueError(f"Incomplete optimizer step in rank {rank} state: {checkpoint}")
+    optimizer.load_rank_state_dict(rank_state)
     return state
 
 

@@ -1,5 +1,7 @@
 """Keep causal Wan VAE checkpoint inputs on the training device."""
 
+from contextlib import nullcontext
+
 import torch
 from torch.utils.checkpoint import checkpoint
 
@@ -100,7 +102,7 @@ class _ReplayCausalCache:
         return tensor
 
 
-def decode_gpu_for_loss(vae, latent, device):
+def decode_gpu_for_loss(vae, latent, device, *, replay_cache=True):
     """Decode the full clip using only device-resident saved tensors."""
     model = vae.model
     decoder = model.decoder
@@ -123,10 +125,13 @@ def decode_gpu_for_loss(vae, latent, device):
             return rgb, *updated
 
         current = x[:, :, index:index + 1]
-        replay = _ReplayCausalCache(decoder, x, index, cache)
-        with torch.autograd.graph.saved_tensors_hooks(replay.pack, replay.unpack):
+        replay = _ReplayCausalCache(decoder, x, index, cache) if replay_cache else None
+        # Keep original causal inputs on GPUs with room. Otherwise regenerate
+        # them on demand. The checkpointed computations and gradients are the same.
+        saved = torch.autograd.graph.saved_tensors_hooks(replay.pack, replay.unpack) if replay else nullcontext()
+        with saved:
             rgb, *cache = checkpoint(decode_chunk, current, *cache, use_reentrant=True)
-        if replay.saved_count != replay.expected:
+        if replay and replay.saved_count != replay.expected:
             raise RuntimeError("Failed to record all causal cache inputs for GPU recomputation")
         frames.append(rgb)
     return torch.cat(frames, dim=2)

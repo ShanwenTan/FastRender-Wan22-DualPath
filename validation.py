@@ -11,6 +11,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from diffsynth.utils.data import save_video
+from PIL import Image
 
 from prompt_rewrite import format_proxy_prompt, rewrite_prompt
 from proxy_types import validate_proxy_type
@@ -47,6 +48,18 @@ def load_validation_cases(settings, *, default_proxy_type=None, use_text_conditi
     return cases
 
 
+def validation_reference_path(cfg, case, *, frame_range=None):
+    _, folder, _, _ = case
+    path = folder / "first_frame.png"
+    if frame_range and frame_range[0]:
+        return folder / "render.mp4"
+    if cfg.get("objective") == "stage1_p5_rgb" and cfg.get("require_native_size") and path.is_file():
+        with Image.open(path) as image:
+            if image.size != (cfg["width"], cfg["height"]):
+                return folder / "render.mp4"
+    return path
+
+
 def render_validation_case(model, cfg, case, *, frame_range=None):
     case_id, folder, prompt, proxy_type = case
     size = (cfg["width"], cfg["height"])
@@ -57,12 +70,13 @@ def render_validation_case(model, cfg, case, *, frame_range=None):
         frame_range=frame_range, proxy_type=proxy_type, require_native_size=native,
     )
     start = frame_range[0] if frame_range is not None else 0
-    if start:
-        first, _ = read_clip(str(folder / "render.mp4"), frame_count, size, cfg["fps"],
+    reference_path = validation_reference_path(cfg, case, frame_range=frame_range)
+    if reference_path.suffix == ".mp4":
+        first, _ = read_clip(str(reference_path), frame_count, size, cfg["fps"],
                              frame_range=(start, start + 1), require_native_size=native)
         reference = first[0]
     else:
-        reference = read_ref(folder / "first_frame.png", size, require_native_size=native)
+        reference = read_ref(reference_path, size, require_native_size=native)
     frames = model.render(proxy, reference, prompt, steps=cfg.get("inference_steps", 3), proxy_type=proxy_type)
     if len(frames) != len(proxy):
         raise ValueError(f"{case_id}: expected {len(proxy)} generated frames, got {len(frames)}")

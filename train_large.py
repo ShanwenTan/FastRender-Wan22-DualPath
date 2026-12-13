@@ -15,7 +15,7 @@ from uuid import uuid4
 import torch
 import torch.distributed as dist
 from accelerate import Accelerator
-from accelerate.utils import InitProcessGroupKwargs, set_seed
+from accelerate.utils import DataLoaderConfiguration, InitProcessGroupKwargs, set_seed
 from diffsynth.utils.data import save_video
 from torch.distributed.device_mesh import init_device_mesh
 from torch.utils.data import DataLoader
@@ -32,7 +32,7 @@ from training_recovery import (
     restore_training_rng, validate_training_options,
 )
 from train_bridge import collate_pairs, load_config, setup_data, validate_video_shape
-from validation import load_validation_cases, render_validation_case, validation_video_record
+from validation import load_validation_cases, render_validation_case, validation_reference_path, validation_video_record
 
 DEFAULT_CONFIG = "configs/train_stage1_p5_rgb.json"
 
@@ -96,10 +96,13 @@ def validate(model, cfg, cases, checkpoint=None, *, weights="live"):
                     "denoiser_steps": cfg.get("inference_steps", 3), "frames": frames_per_video, "fps": cfg["fps"], "cases": rows,
                 }
                 if len(jobs) > 1:
+                    for row, case in zip(rows, cases, strict=True):
+                        row["first_frame"] = str(validation_reference_path(cfg, case))
                     span, short_names = jobs[1]
                     metadata["short_cases"] = [
                         dict(validation_video_record(case, name), source_frame_range=list(span),
-                             frames=span[1] - span[0], model_frames=cfg["frames"])
+                             frames=span[1] - span[0], model_frames=cfg["frames"],
+                             first_frame=str(validation_reference_path(cfg, case, frame_range=span)))
                         for case, name in zip(cases, short_names, strict=True)
                     ]
                 (staging / "cases.json").write_text(
@@ -154,9 +157,11 @@ def validate_checkpoint(model, optimizer, cfg, cases, checkpoint):
         print(f"Validation estimated peak {memory['gpu_estimated_peak_device_gib']:.2f} GiB", flush=True)
 
 
-def run_steps(cfg, accelerator, out, logger, probe_steps):
-    if accelerator.num_processes != 8:
-        raise ValueError("This configuration requires eight ranks on one node")
+def run_steps(cfg, accelerator, out, logger, probe_steps, stop_after=None):
+    is_stage1_paths = cfg.get("objective") == "stage1_p5_rgb"
+    world_size = cfg.get("world_size", 8) if is_stage1_paths else 8
+    if type(world_size) is not int or not 1 <= world_size <= 8 or accelerator.num_processes != world_size:
+        raise ValueError(f"This configuration requires {world_size} ranks on one node")
     batch, accumulation = cfg["micro_batch_size"], cfg["gradient_accumulation_steps"]
     if (type(batch) is not int or batch < 1 or type(accumulation) is not int or accumulation < 1
             or cfg["global_batch_size"] != accelerator.num_processes * batch * accumulation):
@@ -193,13 +198,13 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
     )
     model.train()
     model.eval_conditioning_encoders()
-    limit = probe_steps or cfg["max_steps"]
+    limit = probe_steps or stop_after or cfg["max_steps"]
     if accelerator.is_main_process:
         if not probe_steps:
             (out / "training_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         print(
             f"{cfg['stage']} · {len(data)} samples · {sum(p.numel() for p in parameters):,} trainable DiT parameters "
-            f"· {cfg['learning_rate']:.2g} LR · 8 GPUs × {batch} samples × {accumulation} accumulation "
+            f"· {cfg['learning_rate']:.2g} LR · {world_size} GPUs × {batch} samples × {accumulation} accumulation "
             f"· {cfg['memory_limit_gib']:.2f} GiB target "
             f"· loss forward batch {cfg.get('loss_micro_batch_size', cfg['micro_batch_size'])}",
             flush=True,
@@ -226,7 +231,16 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
         return
     for epoch in range(cfg["epochs"]):
         loader.set_epoch(epoch)
-        for batches in batched(loader, accumulation):
+        epoch_loader = loader
+        if is_stage1_paths and completed_steps:
+            epoch_steps = (len(loader) + accumulation - 1) // accumulation
+            if completed_steps >= epoch_steps:
+                completed_steps -= epoch_steps
+                continue
+            epoch_loader = accelerator.skip_first_batches(loader, completed_steps * accumulation)
+            epoch_loader.set_epoch(epoch)
+            completed_steps = 0
+        for batches in batched(epoch_loader, accumulation):
             if completed_steps:
                 completed_steps -= 1
                 continue
@@ -297,9 +311,13 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
             print(f"PREFLIGHT OK · {step} in-memory updates · validation memory {val_memory}", flush=True)
 
 
-def train(cfg, probe_steps=0):
+def train(cfg, probe_steps=0, *, stop_after=None):
+    is_stage1_paths = cfg.get("objective") == "stage1_p5_rgb"
     accelerator = Accelerator(
         mixed_precision="no",
+        dataloader_config=DataLoaderConfiguration(
+            use_seedable_sampler=is_stage1_paths, data_seed=cfg["seed"] if is_stage1_paths else None,
+        ),
         kwargs_handlers=[InitProcessGroupKwargs(timeout=timedelta(minutes=30))],
     )
     if accelerator.device.type != "cuda":
@@ -310,7 +328,7 @@ def train(cfg, probe_steps=0):
     accelerator.wait_for_everyone()
     logger = StepLogger(out, cfg["stage"]) if accelerator.is_main_process and not probe_steps else nullcontext()
     with logger as step_logger:
-        run_steps(cfg, accelerator, out, step_logger, probe_steps)
+        run_steps(cfg, accelerator, out, step_logger, probe_steps, stop_after)
     accelerator.end_training()
 
 
@@ -320,6 +338,8 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     training = modes.add_parser("train")
     training.add_argument("--resume", action="store_true", help="Resume from the latest training checkpoint")
+    training.add_argument("--stop-after-step", type=int,
+                          help="Save at this absolute Stage 1 step and exit; --resume continues the same schedule")
     probe = modes.add_parser("preflight")
     for mode in (training, probe):
         mode.add_argument("--stage", choices=("short", "full"), required=True)
@@ -342,7 +362,12 @@ def main():
             configure_resume(cfg)
         if cfg.get("init_dit") and not (Path(cfg["init_dit"]) / ".metadata").is_file():
             raise FileNotFoundError(f"Stage two needs the short-stage DiT: {cfg['init_dit']}")
-        train(cfg)
+        if args.stop_after_step is not None and (
+            cfg.get("objective") != "stage1_p5_rgb"
+            or not max(1, cfg.get("resume_step", 0)) <= args.stop_after_step <= cfg["max_steps"]
+        ):
+            parser.error("--stop-after-step must be a Stage 1 step between the resume step and max_steps")
+        train(cfg, stop_after=args.stop_after_step)
     elif args.mode == "preflight":
         if not 1 <= args.steps <= cfg["max_steps"]:
             parser.error("--steps must be between 1 and this stage's max_steps")

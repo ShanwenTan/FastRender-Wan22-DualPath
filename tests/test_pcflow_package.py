@@ -50,21 +50,25 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(cfg['init_dit'], 'output/fastrender-pcflow2/short/last')
         self.assertNotIn('init_lora', cfg)
 
-    def test_default_is_the_five_start_stage_one_configuration(self):
+    def test_default_is_the_pdf_stage_one_configuration(self):
         path = ROOT / DEFAULT_CONFIG
         cfg = load_large_config(path)
         base = load_large_config(BASE_CONFIG, 'short')
         self.assertEqual(cfg['stage'], 'short')
         self.assertEqual(cfg['objective'], 'stage1_p5_rgb')
-        self.assertEqual((cfg['micro_batch_size'], cfg['gradient_accumulation_steps'], cfg['global_batch_size']), (1, 2, 16))
+        self.assertEqual((cfg['world_size'], cfg['global_batch_size']), (8, 16))
+        self.assertEqual(cfg['micro_batch_size'] * cfg['gradient_accumulation_steps'], 2)
+        self.assertEqual(cfg['loss_micro_batch_size'], cfg['micro_batch_size'])
         self.assertEqual(cfg['max_steps'], 3000)
         self.assertFalse(cfg['use_text_conditioning'])
         self.assertIsNone(cfg['prompt_index'])
         self.assertEqual(cfg['allocator_reserve_gib'], 0.0)
-        self.assertEqual(cfg['stage1_loss']['decoder_recompute'], 'gpu')
+        self.assertIn(cfg['stage1_loss']['decoder_recompute'], ('gpu', 'gpu_cache'))
+        self.assertEqual(cfg['stage1_loss']['rgb_l1_weight'], 1)
+        self.assertNotIn('velocity_direction_weight', cfg['stage1_loss'])
         for key in ('width', 'height', 'fps', 'frames', 'source_frames', 'validation',
                     'seed', 'lr_warmup_steps', 'learning_rate',
-                    'loss_micro_batch_size', 'ema_decay', 'save_every', 'inference_steps'):
+                    'ema_decay', 'save_every', 'inference_steps'):
             self.assertEqual(cfg[key], base[key], key)
         with self.assertRaisesRegex(ValueError, 'not configured'):
             load_large_config(path, 'full')

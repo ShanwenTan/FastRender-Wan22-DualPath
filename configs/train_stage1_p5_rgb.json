@@ -16,7 +16,7 @@
   "weight_decay": 0.01,
   "gradient_clip": 1.0,
   "ema_decay": 0.995,
-  "gradient_accumulation_steps": 2,
+  "gradient_accumulation_steps": 1,
   "data_workers": 1,
   "save_every": 100,
   "validation": {
@@ -30,7 +30,7 @@
     ]
   },
   "log_every": 10,
-  "micro_batch_size": 1,
+  "micro_batch_size": 2,
   "global_batch_size": 16,
   "source_frames": 158,
   "expected_pairs": 30597,
@@ -43,13 +43,14 @@
       "frames": 33,
       "epochs": 1,
       "max_steps": 3000,
-      "output_dir": "output/fastrender-pcflow2-stage1-p5-rgb/short",
+      "output_dir": "output/fastrender-pcflow2-stage1-wan22-5b/short",
       "learning_rate": 2e-05,
       "lr_warmup_steps": 100,
       "pixel_loss": {"lambda": 0.0},
       "objective": "stage1_p5_rgb",
-      "loss_micro_batch_size": 1,
-      "stage1_loss": {"rgb_l1_weight": 1.0, "velocity_direction_weight": 0.01, "decoder_recompute": "gpu"}
+      "world_size": 8,
+      "loss_micro_batch_size": 2,
+      "stage1_loss": {"rgb_l1_weight": 1.0, "decoder_recompute": "gpu_cache"}
     }
   },
   "memory_limit_gib": 75,

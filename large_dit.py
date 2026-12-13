@@ -52,7 +52,7 @@ class LargeBridge(ProxyBridge):
             ).to(device=device, dtype=torch.bfloat16)
         dit = self.pipe.dit
         self.pipe.dit = None
-        self.denoiser = WanDenoiser(dit, self.pipe.model_fn)
+        self.denoiser = self.make_denoiser(dit)
         if mesh is not None:
             dit.requires_grad_(True)
             if any(p.dtype != torch.bfloat16 for p in dit.parameters()):
@@ -62,6 +62,9 @@ class LargeBridge(ProxyBridge):
                 block = checkpoint_wrapper(block)
                 dit.blocks[index] = fully_shard(block, mesh=mesh, mp_policy=policy, reshard_after_forward=True)
             fully_shard(self.denoiser, mesh=mesh, mp_policy=policy, reshard_after_forward=True)
+
+    def make_denoiser(self, dit):
+        return WanDenoiser(dit, self.pipe.model_fn)
 
     def decoded_losses(self, latent, target_rgb, indices):
         # Wan's causal decoder needs all preceding latent tokens.

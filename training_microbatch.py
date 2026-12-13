@@ -10,7 +10,10 @@ def backward_training_batch(model, pairs, accelerator, *, loss_micro_batch_size)
     if not pairs:
         raise ValueError("Cannot optimize an empty batch")
     multiple_passes = getattr(model, "training_progress_losses", None)
-    if multiple_passes is not None:
+    path_losses = getattr(model, "training_path_losses", None)
+    if path_losses is not None:
+        backward_divisor = accelerator.gradient_accumulation_steps
+    elif multiple_passes is not None:
         progress_plan = model.sample_training_progresses()
     else:
         sampler = getattr(model, "sample_training_progress", None)
@@ -22,7 +25,10 @@ def backward_training_batch(model, pairs, accelerator, *, loss_micro_batch_size)
     for start in range(0, len(pairs), loss_micro_batch_size):
         part = pairs[start:start + loss_micro_batch_size]
         fraction = len(part) / len(pairs)
-        if multiple_passes is not None:
+        if path_losses is not None:
+            losses = path_losses(part, backward_scale=fraction / backward_divisor)
+            progress = None
+        elif multiple_passes is not None:
             losses = multiple_passes(part, progress_plan)
             progress = None
         else:
